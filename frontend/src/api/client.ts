@@ -129,6 +129,13 @@ export const api = {
     request<KBListResponse>('/api/kb/docs', { signal }),
   addDoc: (doc: { doc_name: string; content: string }) =>
     request<KBAddResponse>('/api/kb/docs', post(doc)),
+  uploadDoc: (file: File, docName?: string) => {
+    const formData = new FormData();
+    formData.append('file', file);
+    if (docName?.trim()) formData.append('doc_name', docName.trim());
+    // 不手动设置 Content-Type，让浏览器自动添加 multipart 边界
+    return request<KBAddResponse>('/api/kb/upload', { method: 'POST', body: formData });
+  },
   listScores: (signal?: AbortSignal) =>
     request<ScoresResponse>('/api/memory/scores', { signal }),
   clearScores: () =>
@@ -146,3 +153,11 @@ export const api = {
     signal?: AbortSignal,
   ) => readInterviewStream('/api/interview/agent/stream', payload, onEvent, signal),
 };
+
+export function uploadKbFile(file: File, docName?: string): Promise<KBAddResponse> {
+  return api.uploadDoc(file, docName);
+}
+
+export function addKbDoc(docName: string, content: string): Promise<KBAddResponse> {
+  return api.addDoc({ doc_name: docName, content });
+}

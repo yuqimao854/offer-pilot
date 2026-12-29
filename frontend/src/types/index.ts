@@ -56,6 +56,7 @@ export interface ChatMessage extends InterviewMessage {
 export interface KBDoc {
   doc_name: string;
   chunks: number;
+  file_url?: string | null;
 }
 
 export interface KBListResponse {
@@ -67,6 +68,7 @@ export interface KBAddResponse {
   doc_name: string;
   chunks_added: number;
   total_chunks: number;
+  file_url?: string | null;
 }
 
 export interface ScoresResponse {

@@ -60,32 +60,54 @@ def fetch_all_chunks() -> list[tuple[str, int, str]]:
     return [(row[0], row[1], row[2]) for row in rows]
 
 
-def fetch_all_chunks_with_embeddings() -> list[tuple[str, int, str, list[float]]]:
-    """读取所有片段及已保存的向量，启动时无需重新调用向量模型"""
+def fetch_all_chunks_with_embeddings() -> list[tuple[str, int, str, list[float], str | None]]:
+    """读取所有片段、已保存的向量和原文件地址，启动时无需重新调用向量模型"""
     with get_conn() as conn:
         rows = conn.execute(
-            "SELECT doc_name, chunk_id, content, embedding::text FROM kb_chunks ORDER BY id"
+            """
+            SELECT doc_name, chunk_id, content, embedding::text,
+                   to_jsonb(kb_chunks) ->> 'file_url'
+            FROM kb_chunks ORDER BY id
+            """
         ).fetchall()
-    return [(row[0], row[1], row[2], [float(x) for x in json.loads(row[3])]) for row in rows]
+    # 旧文档或尚未添加 file_url 列的数据库，原文件地址为 None
+    return [
+        (row[0], row[1], row[2], [float(x) for x in json.loads(row[3])],
+         row[4] if len(row) > 4 else None)
+        for row in rows
+    ]
 
 
-def insert_chunks(rows: list[tuple[str, int, str, list[float]]]) -> None:
-    """在同一个事务里批量写入一篇文档的所有片段和向量"""
+def insert_chunks(
+    rows: list[tuple[str, int, str, list[float]]]
+    | list[tuple[str, int, str, list[float], str | None]],
+) -> None:
+    """在同一个事务里批量写入一篇文档的所有片段、向量和原文件地址"""
     if not rows:
         return
     params = [
-        (doc_name, chunk_id, content, _to_pgvector(vector))
-        for doc_name, chunk_id, content, vector in rows
+        (row[0], row[1], row[2], _to_pgvector(row[3]), row[4] if len(row) > 4 else None)
+        for row in rows
     ]
     with get_conn() as conn:
         with conn.cursor() as cur:
-            cur.executemany(
-                """
-                INSERT INTO kb_chunks (doc_name, chunk_id, content, embedding)
-                VALUES (%s, %s, %s, %s::vector)
-                """,
-                params,
-            )
+            if any(param[4] is not None for param in params):
+                cur.executemany(
+                    """
+                    INSERT INTO kb_chunks (doc_name, chunk_id, content, embedding, file_url)
+                    VALUES (%s, %s, %s, %s::vector, %s)
+                    """,
+                    params,
+                )
+            else:
+                # 手动粘贴的文字和默认文档没有原文件，file_url 保持默认值 NULL
+                cur.executemany(
+                    """
+                    INSERT INTO kb_chunks (doc_name, chunk_id, content, embedding)
+                    VALUES (%s, %s, %s, %s::vector)
+                    """,
+                    [param[:4] for param in params],
+                )
 
 
 def search_chunks_pgvector(

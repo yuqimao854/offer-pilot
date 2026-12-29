@@ -33,6 +33,8 @@ class DocChunk:
     doc_name: str
     chunk_id: int
     content: str
+    # 原文件在对象存储中的地址；手动粘贴的文字没有原文件
+    file_url: str | None = None
 
 
 def split_text(text: str, chunk_size: int = 300, overlap: int = 50) -> list[str]:
@@ -145,19 +147,21 @@ class SimpleKnowledgeBase:
         # 启动时直接读取已保存的原文和向量，不需要重新生成向量
         # 加载失败时停止启动，避免误以为数据库为空而重复写入默认文档
         if self.use_db:
-            for doc_name, chunk_id, content, embedding in db.fetch_all_chunks_with_embeddings():
-                self.chunks.append(DocChunk(doc_name=doc_name, chunk_id=chunk_id, content=content))
+            for doc_name, chunk_id, content, embedding, file_url in db.fetch_all_chunks_with_embeddings():
+                self.chunks.append(DocChunk(
+                    doc_name=doc_name, chunk_id=chunk_id, content=content, file_url=file_url
+                ))
                 self._chunk_tokens.append(Counter(tokenize(content)))
                 self._chunk_embeddings.append(embedding)
 
-    def add_document(self, doc_name: str, text: str) -> int:
+    def add_document(self, doc_name: str, text: str, file_url: str | None = None) -> int:
         pieces = split_text(text)
         if not pieces:
             return 0
 
         start_id = len(self.chunks)
         new_chunks = [
-            DocChunk(doc_name=doc_name, chunk_id=start_id + i, content=piece)
+            DocChunk(doc_name=doc_name, chunk_id=start_id + i, content=piece, file_url=file_url)
             for i, piece in enumerate(pieces)
         ]
 
@@ -169,7 +173,7 @@ class SimpleKnowledgeBase:
             if vectors is None:
                 raise RuntimeError("向量模型不可用，无法生成 512 维向量，文档未保存到数据库")
             db.insert_chunks([
-                (chunk.doc_name, chunk.chunk_id, chunk.content, vector)
+                (chunk.doc_name, chunk.chunk_id, chunk.content, vector, chunk.file_url)
                 for chunk, vector in zip(new_chunks, vectors)
             ])
 

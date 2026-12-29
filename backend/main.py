@@ -1,20 +1,24 @@
 """OfferPilot FastAPI 入口：初始化应用并注册所有 API 路由。"""
 
 import json
+import logging
 import os
-from collections import Counter
+import threading
+from pathlib import Path
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from openai import AsyncOpenAI
+from starlette.concurrency import run_in_threadpool
 from pydantic import ValidationError
 
 from db import is_db_configured
 from agent import MemoryStore, run_interview_agent, stream_interview_agent
 from prompts import DEFAULT_INTERVIEW_BANK, build_analyze_prompt, build_interview_prompt
 from rag import SimpleKnowledgeBase
+from storage import CONTENT_TYPES, delete_from_oss, upload_file_to_storage, extract_text_from_file, is_storage_configured, upload_to_oss
 from schemas import AnalyzeRequest as AnalyzeRequest, InterviewRequest, KBDocumentRequest, MatchReport
 
 # ============== 应用初始化 ==============
@@ -57,24 +61,134 @@ async def health():
         "kb_chunks": len(kb.chunks),
         "memory_scores": len(memory.get_records()),
         "storage": "supabase-pgvector" if is_db_configured() else "local-memory",
+        "oss": "supabase-storage" if is_storage_configured() else "disabled",
     }
 
 
 # ============== M3: 知识库接口 ==============
+logger = logging.getLogger(__name__)
+MAX_UPLOAD_BYTES = 10 * 1024 * 1024
+# 串行写入知识库，避免同时上传时生成重复的片段编号
+kb_write_lock = threading.Lock()
+
+
 @app.get("/api/kb/docs")
 async def list_kb_docs():
-    counts = Counter(chunk.doc_name for chunk in kb.chunks)
-    docs = [{"doc_name": name, "chunks": count} for name, count in counts.items()]
-    return {"total_chunks": len(kb.chunks), "docs": docs}
+    # 每个上传到 OSS 的文件都有唯一地址，因此同名文件也会分别显示
+    # 没有原文件的旧文档和手动粘贴内容，仍按文档名合并
+    grouped: dict[tuple[str, str], dict] = {}
+    for chunk in kb.chunks:
+        key = ("file", chunk.file_url) if chunk.file_url else ("text", chunk.doc_name)
+        if key not in grouped:
+            grouped[key] = {
+                "doc_name": chunk.doc_name,
+                "chunks": 0,
+                "file_url": chunk.file_url,
+            }
+        grouped[key]["chunks"] += 1
+    return {"total_chunks": len(kb.chunks), "docs": list(grouped.values())}
 
 
 @app.post("/api/kb/docs")
 async def add_kb_doc(req: KBDocumentRequest):
-    chunks_added = kb.add_document(req.doc_name.strip(), req.content.strip())
+    doc_name = req.doc_name.strip()
+    content = req.content.strip()
+
+    def save() -> tuple[int, str | None]:
+        file_url = None
+        # 手动粘贴的文字也保存为云端文件，方便之后查看完整内容
+        if content and is_storage_configured():
+            filename = doc_name if Path(doc_name).suffix.lower() in (".txt", ".md") else doc_name + ".txt"
+            try:
+                file_url = upload_file_to_storage(
+                    filename,
+                    req.content.encode("utf-8"),
+                    content_type="text/plain; charset=utf-8",
+                )
+            except RuntimeError as error:
+                raise HTTPException(status_code=502, detail=str(error)) from None
+
+        try:
+            with kb_write_lock:
+                chunks_added = kb.add_document(doc_name, content, file_url=file_url)
+        except Exception as error:
+            logger.warning("文字切块入库失败（%s）", type(error).__name__)
+            if file_url:
+                try:
+                    delete_from_oss(file_url)
+                except RuntimeError:
+                    logger.warning("清理保存失败的 OSS 文件时出错")
+                raise HTTPException(
+                    status_code=500, detail="文字切块入库失败，请检查后端和数据库后重试"
+                ) from None
+            raise
+        return chunks_added, file_url
+
+    chunks_added, file_url = await run_in_threadpool(save)
     return {
-        "doc_name": req.doc_name.strip(),
+        "doc_name": doc_name,
         "chunks_added": chunks_added,
         "total_chunks": len(kb.chunks),
+        "file_url": file_url,
+    }
+
+
+@app.post("/api/kb/upload")
+def upload_kb_file(
+    file: UploadFile = File(...),
+    doc_name: str | None = Form(default=None),
+):
+    """保存原始文件到 OSS，再提取正文、切块并写入知识库。"""
+    # FastAPI 会把同步接口放到线程池中执行，避免上传和向量化阻塞其他请求
+    requested_name = (doc_name or "").strip()
+    doc_name = (file.filename or "").replace("\\", "/").split("/")[-1].strip()
+    ext = Path(doc_name).suffix.lower()
+    if ext not in CONTENT_TYPES:
+        raise HTTPException(status_code=400, detail="仅支持 .pdf、.md、.txt 文件")
+
+    content_bytes = file.file.read(MAX_UPLOAD_BYTES + 1)
+    if len(content_bytes) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="文件不能超过 10 MB")
+
+    # 先验证正文，无法提取文字的文件不会留下无用的云端文件
+    try:
+        text = extract_text_from_file(doc_name, content_bytes)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from None
+    if len(text) < 10:
+        raise HTTPException(
+            status_code=400,
+            detail="文件中可提取的文字少于 10 个字。扫描版 PDF 可能只有图片，请上传可复制文字的文件或直接粘贴内容。",
+        )
+
+    # 文件类型始终以原始文件的扩展名为准；自定义名称只用于知识库展示
+    custom_name = requested_name or doc_name
+
+    file_url = None
+    if is_storage_configured():
+        try:
+            file_url = upload_to_oss(doc_name, content_bytes, CONTENT_TYPES[ext])
+        except RuntimeError as error:
+            raise HTTPException(status_code=502, detail=str(error)) from None
+
+    try:
+        with kb_write_lock:
+            chunks_added = kb.add_document(custom_name, text, file_url=file_url)
+            total_chunks = len(kb.chunks)
+    except Exception as error:
+        logger.warning("文件切块入库失败（%s）", type(error).__name__)
+        if file_url:
+            try:
+                delete_from_oss(file_url)
+            except RuntimeError:
+                logger.warning("清理上传失败的 OSS 文件时出错")
+        raise HTTPException(status_code=500, detail="文件切块入库失败，请检查后端和数据库后重试") from None
+
+    return {
+        "doc_name": custom_name,
+        "chunks_added": chunks_added,
+        "total_chunks": total_chunks,
+        "file_url": file_url,
     }
 
 

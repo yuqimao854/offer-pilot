@@ -8,7 +8,8 @@ OfferPilot 是一个全栈 AI 求职助手，基于 React + TypeScript 和 Pytho
 - **双模式实时模拟面试**：
   - **Agent 流式模式（Agent + SSE）**：自主决策调用工具（检索面经、记录评分、回看短板），并通过 SSE 实时推送工具轨迹、RAG 引用来源、最新评分与面试官逐字回复，支持随时中止；
   - **轻量流式模式**：直接检索 RAG 并流式输出回复。
-- **混合检索 RAG 知识库（Hybrid Search）**：支持上传/拖拽 `.md` / `.txt` 或粘贴文本，结合 **TF-IDF 关键词检索** 与 **本地 ONNX 向量检索（`fastembed` + `BAAI/bge-small-zh-v1.5`，512 维）**，使用 **RRF（Reciprocal Rank Fusion）** 融合排序并展示引用来源。
+- **混合检索 RAG 知识库（Hybrid Search）**：支持上传/拖拽 `.pdf` / `.md` / `.txt`（单个文件不超过 10 MB）或粘贴文本，结合 **TF-IDF 关键词检索** 与 **本地 ONNX 向量检索（`fastembed` + `BAAI/bge-small-zh-v1.5`，512 维）**，使用 **RRF（Reciprocal Rank Fusion）** 融合排序并展示引用来源。
+- **原文件云端归档（OSS）**：上传的文件原样保存到 **Supabase Storage**，手动粘贴的文字自动归档为 UTF-8 文件（默认 `.txt`）。文件地址记录在 `kb_chunks.file_url`，可在文档列表点击「查看原文件」；同名文档按独立文件分别展示。未配置对象存储时，仍可正常切块入库，但不保存原文件。
 - **短期与长期记忆**：多轮对话超过 6 条时自动触发滑动窗口 + 摘要压缩（短期记忆）；面试评分与 512 维知识库向量持久化至 **Supabase PostgreSQL + `pgvector`**（未配置 `DATABASE_URL` 时自动回退至本地内存与 JSON 文件）。
 - **自动化评测**：通过 `backend/eval.py` 量化检验 RAG 同义词召回率、结构化防幻觉与 Agent 工具调用准确率。
 
@@ -18,13 +19,14 @@ OfferPilot 是一个全栈 AI 求职助手，基于 React + TypeScript 和 Pytho
 | --- | --- |
 | 前端 | React 19、TypeScript、Vite、原生 CSS |
 | 后端 | Python 3.12、FastAPI、Pydantic、OpenAI 兼容 API |
-| 检索与存储 | `fastembed`（`BAAI/bge-small-zh-v1.5` 512 维）、TF-IDF + RRF、PostgreSQL + `pgvector`（Supabase）、`psycopg` |
+| 检索与存储 | `fastembed`（`BAAI/bge-small-zh-v1.5` 512 维）、TF-IDF + RRF、PostgreSQL + `pgvector`（Supabase）、Supabase Storage、`psycopg`、`pypdf` |
 | 工程化 | pnpm、uv、Docker Compose |
 
 ## 系统架构
 
 ```mermaid
 flowchart LR
+    API -->|原文件 / 手动笔记| OSS[(Supabase Storage OSS)]
     U[用户浏览器] --> FE[React + TypeScript 前端]
     FE -->|REST / SSE| API[FastAPI 后端]
     API --> P[提示词与 Pydantic 校验]
@@ -49,6 +51,7 @@ offer-pilot/
 ├── docker-compose.yml
 ├── backend/
 │   ├── main.py                  # FastAPI 入口与路由
+│   ├── storage.py               # Supabase Storage 原文件存储与正文提取
 │   ├── db.py                    # Supabase PostgreSQL + pgvector 数据访问层
 │   ├── schemas.py               # 请求与响应 Pydantic 数据结构
 │   ├── prompts.py               # 默认知识库与提示词构建
@@ -99,6 +102,10 @@ cp backend/.env.example backend/.env
    - `LLM_MODEL`：模型名称，默认 `gpt-4o-mini`。
    - `DATABASE_URL`（可选）：Supabase PostgreSQL **Session pooler** 连接串；配置后自动启用云端 `pgvector` 与评分表持久化，不配置则使用本地内存 + JSON 文件。
 
+   - `SUPABASE_URL`、`SUPABASE_SERVICE_ROLE_KEY`（可选）：启用 Supabase Storage 所需配置。密钥仅用于后端，不要提交到 Git。
+   - `SUPABASE_BUCKET`（可选）：存储桶名称，默认 `offer-pilot-files`。使用下方公开预览方式时，需创建公开存储桶，任何拿到文件链接的人都能查看文件。
+   - 已有数据库需执行一次：`alter table kb_chunks add column if not exists file_url text;`
+
 3. 启动前后端：
 
 ```bash
@@ -142,7 +149,8 @@ cd backend && uv run python eval.py
 | POST | `/api/interview/agent` | Agent 模拟面试（非流式 JSON，保留用于自动化评测） |
 | POST | `/api/interview/agent/stream` | Agent + SSE：实时推送工具轨迹、检索来源、评分和面试官逐字回复 |
 | GET | `/api/kb/docs` | 获取知识库文档列表 |
-| POST | `/api/kb/docs` | 添加知识库文档并生成 512 维向量入库 |
+| POST | `/api/kb/docs` | 添加手动输入的文档，归档到 OSS 并生成 512 维向量入库 |
+| POST | `/api/kb/upload` | 上传 PDF / MD / TXT 文件（`file`，可选自定义名称 `doc_name`），保存原文件并提取正文入库 |
 | GET | `/api/memory/scores` | 获取历史评分档案 |
 | DELETE | `/api/memory/scores` | 清空历史评分档案 |
 
