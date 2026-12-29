@@ -15,6 +15,8 @@ def eval_rag() -> dict:
         {"query": "生产环境怎么提升 RAG 召回率？", "expected_keyword": "Hybrid Search"},
         {"query": "多轮对话超过上下文窗口怎么处理记忆？", "expected_keyword": "滑动窗口"},
         {"query": "怎么降低大模型幻觉、保证有原文依据？", "expected_keyword": "source_quote"},
+        # 同义表达测试：用户换一种说法提问，检验向量检索能否找到含义相近的片段
+        {"query": "怎么实现打字机效果且不出现奇怪符号？", "expected_keyword": "TextDecoder"},
     ]
 
     passed = 0

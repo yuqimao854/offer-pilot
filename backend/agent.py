@@ -9,6 +9,7 @@ from typing import Any
 from dotenv import load_dotenv
 from openai import AsyncOpenAI
 
+import db
 from rag import SimpleKnowledgeBase
 
 load_dotenv()
@@ -18,11 +19,16 @@ MEMORY_FILE = Path(__file__).parent / "memory_store.json"
 
 # ============== 1. 长期记忆：评分档案落盘（重启不丢） ==============
 class MemoryStore:
-    def __init__(self, path: Path = MEMORY_FILE) -> None:
-        self.path = path
+    def __init__(self, path: Path | None = None) -> None:
+        # 未指定路径且配置了数据库：使用 Supabase
+        # 指定路径（如 eval.py 的临时文件）或未配置数据库：使用本地 JSON
+        self.use_db = path is None and db.is_db_configured()
+        self.path = path if path is not None else MEMORY_FILE
         self.records: list[dict[str, Any]] = self._load()
 
     def _load(self) -> list[dict[str, Any]]:
+        if self.use_db:
+            return db.fetch_scores()
         if not self.path.exists():
             return []
         try:
@@ -43,14 +49,24 @@ class MemoryStore:
             "comment": comment,
             "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         }
+        if self.use_db:
+            db.insert_score(entry["topic"], entry["score"], entry["comment"], entry["time"])
+            self.records.append(entry)
+            return entry
         self.records.append(entry)
         self._save()
         return entry
 
     def get_records(self) -> list[dict[str, Any]]:
+        if self.use_db:
+            self.records = db.fetch_scores()
         return list(self.records)
 
     def clear(self) -> None:
+        if self.use_db:
+            db.clear_scores()
+            self.records = []
+            return
         self.records = []
         self._save()
 
@@ -414,14 +430,14 @@ async def _demo() -> None:
     )
     model = os.getenv("LLM_MODEL", "gpt-4o-mini")
 
-    kb = SimpleKnowledgeBase()
+    kb = SimpleKnowledgeBase(use_db=False)
     kb.add_document(
         "demo-bank.md",
         "【SSE 流式输出】前端用 fetch + ReadableStream + TextDecoder({ stream: true }) 防中文乱码，"
         "用 buffer 按 \\n\\n 切完整帧。\n"
         "【RAG 混合检索】线上把 BM25 关键词检索和向量检索结合，再做 Rerank 精排。",
     )
-    memory = MemoryStore()
+    memory = MemoryStore(path=MEMORY_FILE)
 
     demo_messages = [
         {"role": "assistant", "content": "请讲讲大模型流式对话为什么用 SSE 而不用 WebSocket？"},

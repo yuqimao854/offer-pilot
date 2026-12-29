@@ -11,6 +11,7 @@ from fastapi.responses import StreamingResponse
 from openai import AsyncOpenAI
 from pydantic import ValidationError
 
+from db import is_db_configured
 from agent import MemoryStore, run_interview_agent, stream_interview_agent
 from prompts import DEFAULT_INTERVIEW_BANK, build_analyze_prompt, build_interview_prompt
 from rag import SimpleKnowledgeBase
@@ -38,7 +39,14 @@ MODEL = os.getenv("LLM_MODEL", "gpt-4o-mini")
 # ============== M3 & M4: 初始化知识库与长期记忆 ==============
 kb = SimpleKnowledgeBase()
 memory = MemoryStore()
-kb.add_document("default-ai-interview-bank.md", DEFAULT_INTERVIEW_BANK)
+# 仅在知识库为空时写入默认面经，避免重启后重复插入
+if not kb.chunks:
+    # 默认面经按主题分段入库，避免不同主题混在同一个片段里影响检索
+    for section in DEFAULT_INTERVIEW_BANK.split("\n\n"):
+        section = section.strip()
+        if section:
+            title = section.split("】")[0].lstrip("【")
+            kb.add_document(title, section)
 
 
 # ============== 健康检查 ==============
@@ -48,6 +56,7 @@ async def health():
         "status": "ok",
         "kb_chunks": len(kb.chunks),
         "memory_scores": len(memory.get_records()),
+        "storage": "supabase-pgvector" if is_db_configured() else "local-memory",
     }
 
 

@@ -1,7 +1,31 @@
+import logging
 import math
+import os
 import re
-from collections import Counter
+import threading
+import time
+from collections import Counter, defaultdict, deque
 from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal
+
+import db
+
+if TYPE_CHECKING:
+    from fastembed import TextEmbedding
+
+logger = logging.getLogger(__name__)
+
+# 中文轻量向量模型：首次使用时下载（约 90MB），之后在本机运行，不消耗大模型 API 额度
+EMBEDDING_MODEL = "BAAI/bge-small-zh-v1.5"
+# RRF 公式里的固定常数，常用值为 60：让第一名和第二名之间的差距不会过大
+RRF_K = 60
+SearchMode = Literal["hybrid", "keyword", "vector"]
+
+# 整个进程只加载一份模型，多个知识库共用（相当于前端的模块级单例）
+_embedding_model: "TextEmbedding | None" = None
+_embedding_unavailable = False
+_embedding_lock = threading.RLock()
 
 
 @dataclass
@@ -36,22 +60,131 @@ def tokenize(text: str) -> list[str]:
     return en_tokens + zh_chars + zh_bigrams
 
 
-class SimpleKnowledgeBase:
-    """轻量级 RAG 知识库（TF-IDF 关键词打分，后续可叠加向量检索做 Hybrid Search）"""
+def _normalize(vector: Any) -> list[float]:
+    """把向量的长度变成 1（归一化），这样两个向量逐项相乘再相加就是余弦相似度"""
+    values = [float(x) for x in vector]
+    length = math.sqrt(sum(x * x for x in values))
+    if length == 0:
+        return values
+    return [x / length for x in values]
 
-    def __init__(self) -> None:
+
+def _disable_embeddings(error: Exception) -> None:
+    """向量模型出错时只提醒一次，避免每次搜索都重复等待下载"""
+    global _embedding_model, _embedding_unavailable
+    _embedding_model = None
+    _embedding_unavailable = True
+    logger.warning(
+        "向量模型 %s 不可用，已自动降级为仅关键词检索（本次运行期间不再重试，"
+        "重启后端可重新尝试）。原因：%s: %s",
+        EMBEDDING_MODEL, type(error).__name__, error,
+    )
+
+
+def _get_embedding_model() -> "TextEmbedding | None":
+    """懒加载：第一次需要把文字转成向量时才加载模型"""
+    global _embedding_model
+    with _embedding_lock:
+        if _embedding_model is not None:
+            return _embedding_model
+        if _embedding_unavailable:
+            return None
+        try:
+            # 放在函数内部导入：即使没安装 fastembed，关键词检索也能正常使用
+            from fastembed import TextEmbedding
+
+            # fastembed 默认存在系统临时目录，可能被清理；这里改存到用户的缓存目录
+            cache_dir = os.getenv("FASTEMBED_CACHE_PATH") or str(
+                Path.home() / ".cache" / "offer-pilot" / "fastembed"
+            )
+            # 已有缓存时优先离线加载；首次运行直接下载，避免打印没有缓存的误导性错误
+            cache = Path(cache_dir)
+            if cache.is_dir() and any(cache.glob("**/model_optimized.onnx")):
+                try:
+                    _embedding_model = TextEmbedding(
+                        model_name=EMBEDDING_MODEL, cache_dir=cache_dir, local_files_only=True
+                    )
+                except Exception:
+                    _embedding_model = None
+            if _embedding_model is None:
+                # 从 HuggingFace 下载（可用 HF_ENDPOINT 指定镜像）
+                _embedding_model = TextEmbedding(model_name=EMBEDDING_MODEL, cache_dir=cache_dir)
+            return _embedding_model
+        except Exception as error:
+            _disable_embeddings(error)
+            return None
+
+
+def _embed(texts: list[str]) -> list[list[float]] | None:
+    """批量把文字转成归一化向量；失败时返回 None，由调用方降级"""
+    with _embedding_lock:
+        model = _get_embedding_model()
+        if model is None:
+            return None
+        try:
+            vectors = [_normalize(v) for v in model.embed(texts)]
+            if len(vectors) != len(texts):
+                raise ValueError("生成的向量数量与输入文本数量不一致")
+            return vectors
+        except Exception as error:
+            _disable_embeddings(error)
+            return None
+
+
+class SimpleKnowledgeBase:
+    """轻量级 RAG 知识库：TF-IDF 关键词检索 + 本地向量语义检索 + RRF 融合排序"""
+
+    def __init__(self, use_db: bool = True) -> None:
         self.chunks: list[DocChunk] = []
         self._chunk_tokens: list[Counter[str]] = []
+        # 三个列表下标一一对应：第 i 个片段 -> 第 i 个词频表 -> 第 i 个向量
+        # 向量化失败时用空列表占位，保证下标不错位
+        self._chunk_embeddings: list[list[float]] = []
+        self.use_db = use_db and db.is_db_configured()
+
+        # 启动时直接读取已保存的原文和向量，不需要重新生成向量
+        # 加载失败时停止启动，避免误以为数据库为空而重复写入默认文档
+        if self.use_db:
+            for doc_name, chunk_id, content, embedding in db.fetch_all_chunks_with_embeddings():
+                self.chunks.append(DocChunk(doc_name=doc_name, chunk_id=chunk_id, content=content))
+                self._chunk_tokens.append(Counter(tokenize(content)))
+                self._chunk_embeddings.append(embedding)
 
     def add_document(self, doc_name: str, text: str) -> int:
         pieces = split_text(text)
+        if not pieces:
+            return 0
+
         start_id = len(self.chunks)
-        for i, piece in enumerate(pieces):
-            self.chunks.append(DocChunk(doc_name=doc_name, chunk_id=start_id + i, content=piece))
-            self._chunk_tokens.append(Counter(tokenize(piece)))
+        new_chunks = [
+            DocChunk(doc_name=doc_name, chunk_id=start_id + i, content=piece)
+            for i, piece in enumerate(pieces)
+        ]
+
+        # 1. 批量生成语义向量：每个片段变成 512 个小数
+        vectors = _embed(pieces)
+
+        # 2. 数据库模式下先持久化，成功后再更新内存，保证两边一致
+        if self.use_db:
+            if vectors is None:
+                raise RuntimeError("向量模型不可用，无法生成 512 维向量，文档未保存到数据库")
+            db.insert_chunks([
+                (chunk.doc_name, chunk.chunk_id, chunk.content, vector)
+                for chunk, vector in zip(new_chunks, vectors)
+            ])
+
+        # 3. 保存原文、分词结果和向量到内存
+        for chunk in new_chunks:
+            self.chunks.append(chunk)
+            self._chunk_tokens.append(Counter(tokenize(chunk.content)))
+        if vectors is None:
+            self._chunk_embeddings.extend([] for _ in pieces)
+        else:
+            self._chunk_embeddings.extend(vectors)
         return len(pieces)
 
-    def search(self, query: str, top_k: int = 3) -> list[tuple[DocChunk, float]]:
+    def _keyword_rank(self, query: str) -> list[tuple[int, float]]:
+        """关键词检索（原有 TF-IDF 逻辑）：看查询和片段有多少相同的词"""
         if not self.chunks:
             return []
         q_tokens = tokenize(query)
@@ -59,39 +192,157 @@ class SimpleKnowledgeBase:
             return []
 
         n_docs = len(self.chunks)
-        scores: list[tuple[DocChunk, float]] = []
+        scores: list[tuple[int, float]] = []
 
-        for chunk, token_counts in zip(self.chunks, self._chunk_tokens):
+        for idx, token_counts in enumerate(self._chunk_tokens):
             doc_len = sum(token_counts.values()) or 1
             score = 0.0
             for t in set(q_tokens):
+                # TF：这个词在当前片段中出现得多不多
                 tf = token_counts.get(t, 0) / doc_len
                 if tf == 0:
                     continue
+                # IDF：这个词在整个知识库里越稀有，权重越高
                 df = sum(1 for c in self._chunk_tokens if t in c)
                 idf = math.log((n_docs + 1) / (df + 1)) + 1.0
                 score += tf * idf
             if score > 0:
-                scores.append((chunk, round(score, 4)))
+                scores.append((idx, round(score, 4)))
 
         scores.sort(key=lambda x: x[1], reverse=True)
-        return scores[:top_k]
+        return scores
+
+    def _vector_rank(self, query: str) -> list[tuple[int, float]]:
+        """向量检索：把查询也转成向量，比较它和每个片段的语义相似度"""
+        if not self.chunks or not query.strip() or _embedding_unavailable:
+            return []
+
+        # 如果之前有片段没生成向量，在这里补齐
+        missing = [i for i, v in enumerate(self._chunk_embeddings) if not v]
+        if missing:
+            recovered = _embed([self.chunks[i].content for i in missing])
+            if recovered is None:
+                return []
+            for i, vector in zip(missing, recovered):
+                self._chunk_embeddings[i] = vector
+
+        query_vectors = _embed([query.strip()])
+        if query_vectors is None:
+            return []
+        query_vector = query_vectors[0]
+
+        if self.use_db:
+            try:
+                # 取回当前知识库的完整排名，交给后面的 RRF 与关键词排名融合
+                rows = db.search_chunks_pgvector(query_vector, top_k=len(self.chunks))
+                indices: dict[tuple[str, int, str], deque[int]] = defaultdict(deque)
+                for idx, chunk in enumerate(self.chunks):
+                    indices[(chunk.doc_name, chunk.chunk_id, chunk.content)].append(idx)
+
+                db_scores: list[tuple[int, float]] = []
+                for doc_name, chunk_id, content, similarity in rows:
+                    matches = indices.get((doc_name, chunk_id, content))
+                    if matches:
+                        idx = matches.popleft()
+                        if similarity > 0:
+                            db_scores.append((idx, similarity))
+
+                # 数据库中的片段与当前内存缓存不一致时，降级为本地向量检索
+                if any(len(q) > 0 for q in indices.values()):
+                    raise RuntimeError("数据库片段与内存缓存不一致")
+                db_scores.sort(key=lambda x: x[1], reverse=True)
+                return db_scores
+            except Exception as error:
+                logger.warning("pgvector 检索失败，已降级为本地向量检索（%s）", type(error).__name__)
+
+        scores: list[tuple[int, float]] = []
+        for idx, vector in enumerate(self._chunk_embeddings):
+            # 两个向量都已归一化，点积就是余弦相似度：越接近 1，意思越相近
+            similarity = sum(a * b for a, b in zip(query_vector, vector))
+            if similarity > 0:
+                scores.append((idx, similarity))
+
+        scores.sort(key=lambda x: x[1], reverse=True)
+        return scores
+
+    def search(
+        self,
+        query: str,
+        top_k: int = 3,
+        mode: SearchMode = "hybrid",
+    ) -> list[tuple[DocChunk, float]]:
+        """搜索知识库。mode：keyword=关键词，vector=语义向量，hybrid=混合（默认）"""
+        if mode not in ("hybrid", "keyword", "vector"):
+            raise ValueError(f"不支持的检索模式：{mode}")
+        if not self.chunks or not query.strip():
+            return []
+
+        if mode == "keyword":
+            ranked = self._keyword_rank(query)
+        else:
+            vector_ranked = self._vector_rank(query)
+            if _embedding_unavailable:
+                # 向量模型不可用：返回原来的关键词检索结果，保证服务不中断
+                ranked = self._keyword_rank(query)
+            elif mode == "vector":
+                ranked = [(idx, round(score, 4)) for idx, score in vector_ranked]
+            else:
+                # RRF 融合：不直接比较两种检索的分数（量纲不同），只看排名
+                # 名次从 1 开始，每张榜贡献 1 / (60 + 名次)，两边都靠前的片段总分更高
+                rrf_scores: dict[int, float] = {}
+                for ranking in (self._keyword_rank(query), vector_ranked):
+                    for rank, (idx, _) in enumerate(ranking, start=1):
+                        rrf_scores[idx] = rrf_scores.get(idx, 0.0) + 1.0 / (RRF_K + rank)
+                # RRF 分数相同时，优先放语义相似度更高的片段
+                vector_scores = dict(vector_ranked)
+                fused = sorted(
+                    rrf_scores.items(),
+                    key=lambda x: (x[1], vector_scores.get(x[0], 0.0)),
+                    reverse=True,
+                )
+                ranked = [(idx, round(score, 4)) for idx, score in fused]
+
+        return [(self.chunks[idx], score) for idx, score in ranked[:top_k]]
 
 
 if __name__ == "__main__":
-    kb = SimpleKnowledgeBase()
-    sample_doc = (
-        "【SSE 流式输出高频面经】大模型流式输出通常使用 Server-Sent Events（SSE）而不是 WebSocket，"
-        "因为对话生成是服务端单向推送，基于 HTTP 更易穿透代理与网关。前端使用 fetch 配合 ReadableStream "
-        "和 TextDecoder({ stream: true }) 处理 UTF-8 中文多字节分包，并用 buffer 按 \\n\\n 切分完整帧。\n\n"
-        "【RAG 检索增强高频面经】RAG 的核心流程包括文档切块（Chunking）、向量化/建索引、检索（Retrieval）和增强生成。"
-        "生产环境为了提升召回率，通常采用向量检索 + BM25 关键词检索的混合检索（Hybrid Search），再配合 Rerank 精排。\n\n"
-        "【Agent 编排与记忆高频面经】LLM 本身无状态，多轮对话超过上下文窗口需要做滑动窗口 + 摘要压缩（短期记忆），"
-        "跨会话用户画像则存入数据库或向量库（长期记忆）。"
-    )
-    count = kb.add_document("ai-interview-bank.md", sample_doc)
-    print(f"已入库 {count} 个片段\n")
+    from prompts import DEFAULT_INTERVIEW_BANK
 
-    for chunk, score in kb.search("前端怎么处理中文乱码和流式分包？", top_k=2):
-        print(f"[相关度 {score}] 来源: {chunk.doc_name}#{chunk.chunk_id}")
-        print(chunk.content, "\n")
+    # 只显示本模块的警告，避免第三方下载库输出大量请求日志
+    logging.basicConfig(level=logging.WARNING, format="%(levelname)s: %(message)s")
+    logging.getLogger("huggingface_hub").setLevel(logging.ERROR)
+    import warnings
+    warnings.filterwarnings("ignore", message=".*unauthenticated requests.*")
+
+    kb = SimpleKnowledgeBase(use_db=False)
+    # 把默认面经按段落分开入库，让 SSE、RAG、Agent、防幻觉四个主题各自成为独立片段，方便对比
+    sections = [section.strip() for section in DEFAULT_INTERVIEW_BANK.split("\n\n") if section.strip()]
+    ingest_start = time.perf_counter()
+    for section in sections:
+        title = section.split("】")[0].lstrip("【")
+        kb.add_document(title, section)
+    ingest_ms = (time.perf_counter() - ingest_start) * 1000
+
+    print(f"已入库 {len(kb.chunks)} 个片段（含模型加载，耗时 {ingest_ms:.2f} ms）")
+    if kb._chunk_embeddings and kb._chunk_embeddings[0]:
+        print(f"向量模型：{EMBEDDING_MODEL}，维度：{len(kb._chunk_embeddings[0])}")
+    else:
+        print("向量模型不可用，当前只有关键词检索")
+
+    queries = [
+        ("查询 A（换一种说法）", "前端怎么实现打字机效果且不出现奇怪符号？"),
+        ("查询 B（精确技术术语）", "RAG 混合检索 BM25 Rerank"),
+    ]
+    modes: list[SearchMode] = ["keyword", "vector", "hybrid"]
+
+    for label, query in queries:
+        print(f"\n===== {label}：{query} =====")
+        for mode in modes:
+            start = time.perf_counter()
+            hits = kb.search(query, top_k=3, mode=mode)
+            elapsed = (time.perf_counter() - start) * 1000
+            print(f"[{mode}] ({elapsed:.2f} ms)")
+            if not hits:
+                print("  （没有命中结果）")
+            for rank, (chunk, score) in enumerate(hits, start=1):
+                print(f"  {rank}. [{score:.4f}] {chunk.doc_name}#{chunk.chunk_id}: {chunk.content[:45]}...")
