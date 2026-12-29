@@ -1,0 +1,11 @@
+**/.env
+**/.env.*
+.venv/
+__pycache__/
+*.py[cod]
+.git/
+.gitignore
+_eval_tmp_memory.json
+eval_report.json
+memory_store.json
+.DS_Store

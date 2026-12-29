@@ -1,0 +1,31 @@
+# 环境变量与密钥
+**/.env
+.env.*
+!.env.example
+
+# 前端依赖与构建产物
+node_modules/
+dist/
+dist-ssr/
+*.local
+*.tsbuildinfo
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+# 评测与本地数据
+backend/_eval_tmp_memory.json
+backend/eval_report.json
+backend/memory_store.json
+
+# 系统与编辑器
+.DS_Store
+.idea/
+.vscode/*
+!.vscode/extensions.json
+*.log

@@ -1,0 +1,20 @@
+[project]
+name = "backend"
+version = "0.1.0"
+description = "OfferPilot FastAPI 后端：AI 简历诊断与模拟面试"
+readme = "README.md"
+authors = [
+    { name = "Maple Yu - Corporate (Contractor)", email = "Maple.Yu@berlinpackaging.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.169.1",
+    "openai>=3.76.1",
+    "pydantic>=2.14.4",
+    "python-dotenv>=1.2.5",
+    "uvicorn>=0.58.0",
+]
+
+# 应用直接运行模块脚本，无需构建 Python 包
+[tool.uv]
+package = false
