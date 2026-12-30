@@ -2,9 +2,11 @@
 
 [services.frontend]
 root = "frontend/"
+framework = "vite"
 
 [services.backend]
 root = "backend/"
+framework = "fastapi"
 entrypoint = "main:app"
 
 [[rewrites]]
