@@ -4,10 +4,11 @@ import json
 import logging
 import os
 import threading
+import time
 from pathlib import Path
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from openai import AsyncOpenAI
@@ -16,8 +17,9 @@ from pydantic import ValidationError
 
 from db import is_db_configured
 from agent import MemoryStore, run_interview_agent, stream_interview_agent
+from llm_router import build_chat_kwargs, get_routing_summary, select_route
 from prompts import DEFAULT_INTERVIEW_BANK, build_analyze_prompt, build_interview_prompt
-from rag import SimpleKnowledgeBase
+from rag import SimpleKnowledgeBase, is_local_embedding_disabled
 from storage import CONTENT_TYPES, delete_from_oss, upload_file_to_storage, extract_text_from_file, is_storage_configured, upload_to_oss
 from schemas import AnalyzeRequest as AnalyzeRequest, InterviewRequest, KBDocumentRequest, MatchReport
 
@@ -32,6 +34,8 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    # 允许跨域前端读取本次分析使用的模型和耗时
+    expose_headers=["X-OfferPilot-Model", "X-OfferPilot-Latency-Ms"],
 )
 
 client = AsyncOpenAI(
@@ -62,11 +66,19 @@ async def health():
         "memory_scores": len(memory.get_records()),
         "storage": "supabase-pgvector" if is_db_configured() else "local-memory",
         "oss": "supabase-storage" if is_storage_configured() else "disabled",
+        "model_routing": get_routing_summary(),
+        "embedding": "disabled" if is_local_embedding_disabled() else "fastembed",
     }
 
 
 # ============== M3: 知识库接口 ==============
 logger = logging.getLogger(__name__)
+# 让直接运行 uvicorn 时也能看到模型路由日志
+if not logging.getLogger().handlers and not logger.handlers:
+    log_handler = logging.StreamHandler()
+    log_handler.setFormatter(logging.Formatter("%(levelname)s: %(name)s - %(message)s"))
+    logger.addHandler(log_handler)
+    logger.setLevel(logging.INFO)
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 # 串行写入知识库，避免同时上传时生成重复的片段编号
 kb_write_lock = threading.Lock()
@@ -206,14 +218,16 @@ async def clear_memory_scores():
 
 # ============== M1: 简历匹配分析接口 ==============
 @app.post("/api/analyze", response_model=MatchReport)
-async def analyze_resume(req: AnalyzeRequest):
+async def analyze_resume(req: AnalyzeRequest, response: Response = None):  # type: ignore[assignment]
     system_prompt, user_prompt = build_analyze_prompt(req)
+    route = select_route("analyze")
+    started = time.perf_counter()
 
     last_error = ""
     for _ in range(3):
         try:
             resp = await client.chat.completions.create(
-                model=MODEL,
+                **build_chat_kwargs(route),
                 temperature=0.2,
                 response_format={"type": "json_object"},
                 messages=[
@@ -222,7 +236,20 @@ async def analyze_resume(req: AnalyzeRequest):
                 ],
             )
             raw = resp.choices[0].message.content or "{}"
-            return MatchReport.model_validate_json(raw)
+            report = MatchReport.model_validate_json(raw)
+            # 耗时包含模型调用和可能发生的重试；诊断信息放在响应头，不改变 JSON
+            latency_ms = round((time.perf_counter() - started) * 1000)
+            if response is not None:
+                response.headers["X-OfferPilot-Model"] = route.model
+                response.headers["X-OfferPilot-Latency-Ms"] = str(latency_ms)
+            logger.info(
+                "简历分析完成: route=%s, model=%s, thinking=%s, latency_ms=%d",
+                route.tier,
+                route.model,
+                "default" if route.thinking_enabled is None else route.thinking_enabled,
+                latency_ms,
+            )
+            return report
         except (ValidationError, json.JSONDecodeError) as exc:
             last_error = str(exc)
             continue
@@ -270,8 +297,9 @@ async def interview_stream(req: InterviewRequest):
             if sources_payload:
                 yield f"data: {json.dumps({'sources': sources_payload}, ensure_ascii=False)}\n\n"
 
+            route = select_route("interview")
             stream = await client.chat.completions.create(
-                model=MODEL,
+                **build_chat_kwargs(route),
                 temperature=0.5,
                 stream=True,
                 messages=llm_messages,
@@ -300,7 +328,8 @@ async def interview_agent(req: InterviewRequest):
     try:
         result = await run_interview_agent(
             client=client,
-            model=MODEL,
+            # model=None 表示由 Agent 自动为面试和摘要选择对应路线
+            model=None,
             kb=kb,
             memory=memory,
             jd=req.jd,
@@ -318,7 +347,8 @@ async def interview_agent_stream(req: InterviewRequest):
     async def event_generator():
         events = stream_interview_agent(
             client=client,
-            model=MODEL,
+            # model=None 表示由 Agent 自动为面试和摘要选择对应路线
+            model=None,
             kb=kb,
             memory=memory,
             jd=req.jd,

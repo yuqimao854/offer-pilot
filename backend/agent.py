@@ -10,6 +10,7 @@ from dotenv import load_dotenv
 from openai import AsyncOpenAI
 
 import db
+from llm_router import build_chat_kwargs, select_route
 from rag import SimpleKnowledgeBase
 
 load_dotenv()
@@ -120,7 +121,7 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
 # ============== 3. 短期记忆：滑动窗口 + 摘要压缩 ==============
 async def compress_messages(
     client: AsyncOpenAI,
-    model: str,
+    model: str | None,
     messages: list[dict[str, str]],
     window_size: int = 6,
 ) -> tuple[list[dict[str, str]], str]:
@@ -130,10 +131,12 @@ async def compress_messages(
 
     older = messages[:-window_size]
     recent = messages[-window_size:]
+    # 保留原有 model 参数以兼容旧调用；摘要始终使用快速路线
+    summary_route = select_route("summary")
     history_text = "\n".join(f"{m['role']}: {m['content']}" for m in older)
 
     resp = await client.chat.completions.create(
-        model=model,
+        **build_chat_kwargs(summary_route),
         temperature=0.2,
         messages=[
             {
@@ -237,14 +240,20 @@ def _execute_tool_call(
 
 async def run_interview_agent(
     client: AsyncOpenAI,
-    model: str,
     kb: SimpleKnowledgeBase,
     memory: MemoryStore,
     jd: str,
     resume: str,
     messages: list[dict[str, str]],
     max_steps: int = 4,
+    # 放在末尾，避免影响前面的必填参数；调用方传入 model 时仍然有效
+    *,
+    model: str | None = None,
 ) -> dict[str, Any]:
+    # 显式传入 model 时优先使用它；否则使用默认面试路由
+    interview_route = select_route("interview")
+    if model is not None:
+        interview_route.model = model
     compressed_msgs, summary = await compress_messages(client, model, messages)
 
     working_messages = _build_working_messages(compressed_msgs, jd, resume)
@@ -254,7 +263,7 @@ async def run_interview_agent(
 
     for _ in range(max_steps):
         resp = await client.chat.completions.create(
-            model=model,
+            **build_chat_kwargs(interview_route),
             temperature=0.4,
             messages=working_messages,
             tools=TOOLS_SCHEMA,
@@ -321,15 +330,21 @@ async def run_interview_agent(
 
 async def stream_interview_agent(
     client: AsyncOpenAI,
-    model: str,
     kb: SimpleKnowledgeBase,
     memory: MemoryStore,
     jd: str,
     resume: str,
     messages: list[dict[str, str]],
     max_steps: int = 4,
+    # 放在末尾，避免影响前面的必填参数；调用方传入 model 时仍然有效
+    *,
+    model: str | None = None,
 ) -> AsyncGenerator[dict[str, Any], None]:
     """实时推送 Agent 的记忆摘要、工具轨迹、检索来源、评分和回复文本。"""
+    # 显式传入 model 时优先使用它；否则使用默认面试路由
+    interview_route = select_route("interview")
+    if model is not None:
+        interview_route.model = model
     compressed_msgs, summary = await compress_messages(client, model, messages)
     if summary:
         yield {"memory_summary": summary}
@@ -339,7 +354,7 @@ async def stream_interview_agent(
 
     for _ in range(max_steps):
         stream = await client.chat.completions.create(
-            model=model,
+            **build_chat_kwargs(interview_route),
             temperature=0.4,
             messages=working_messages,
             stream=True,

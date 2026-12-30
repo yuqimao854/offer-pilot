@@ -51,6 +51,7 @@ offer-pilot/
 ├── docker-compose.yml
 ├── backend/
 │   ├── main.py                  # FastAPI 入口与路由
+│   ├── llm_router.py            # 按任务选择模型和思考模式
 │   ├── storage.py               # Supabase Storage 原文件存储与正文提取
 │   ├── db.py                    # Supabase PostgreSQL + pgvector 数据访问层
 │   ├── schemas.py               # 请求与响应 Pydantic 数据结构
@@ -143,7 +144,7 @@ cd backend && uv run python eval.py
 
 | 方法 | 路径 | 功能 |
 | --- | --- | --- |
-| GET | `/health` | 健康检查（返回当前存储引擎 `supabase-pgvector` 或 `local-memory`） |
+| GET | `/health` | 健康检查（返回当前存储引擎、模型路由和向量检索状态） |
 | POST | `/api/analyze` | 简历与 JD 匹配诊断 |
 | POST | `/api/interview/stream` | 轻量 SSE 流式模拟面试（仅 RAG 检索，不调工具） |
 | POST | `/api/interview/agent` | Agent 模拟面试（非流式 JSON，保留用于自动化评测） |
@@ -169,10 +170,49 @@ docker compose up --build
 VITE_API_BASE=https://your-api.example.com docker compose up --build
 ```
 
+## 模型与思考模式路由
+
+`backend/llm_router.py` 按任务选择模型：
+
+- **快速通道**：简历诊断（`analyze`）和历史对话摘要（`summary`）使用 `LLM_FAST_MODEL`，未配置时回退到 `LLM_MODEL`。支持切换思考模式的通义千问模型默认关闭深度思考；其他模型不发送该私有参数。
+- **主通道**：模拟面试（`interview`）使用 `LLM_MODEL`，保留模型默认的思考行为。
+- `LLM_FAST_DISABLE_THINKING=false` 可让快速通道恢复模型默认行为。
+- `POST /api/analyze` 通过 `X-OfferPilot-Model` 和 `X-OfferPilot-Latency-Ms` 响应头返回本次使用的模型和耗时。
+
+## 低内存降级
+
+默认 `DISABLE_LOCAL_EMBEDDING=false`，使用 TF-IDF + `fastembed` 混合检索。在 Render Free 等 512MB 内存的云容器上，可设置 `DISABLE_LOCAL_EMBEDDING=true`（也接受 `1` 或 `yes`）并重新部署/重启：后端不会加载 `fastembed`，检索降级为 TF-IDF 关键词检索。原文件仍保存到 Supabase Storage，新文档的文字片段仍写入 PostgreSQL，向量字段为 `NULL`。
+
+现有数据库的 `kb_chunks.embedding` 如果是非空列，后端会在首次以降级模式写入文档时自动取消该列的非空限制（`ALTER TABLE kb_chunks ALTER COLUMN embedding DROP NOT NULL`），保留已有数据；数据库用户需要拥有修改表结构的权限。重新启用向量检索后，缺少的向量会在检索时在内存中补算。可通过 `GET /health` 的 `embedding` 字段（`fastembed` 或 `disabled`）和 `model_routing` 查看当前配置。
+
+## Render + Vercel 免费公网部署
+
+先准备好已有的 Supabase PostgreSQL（启用 `pgvector` 并创建数据表）和 Storage 存储桶。
+
+**Render 后端**
+
+1. 新建 **Web Service**，连接 GitHub 仓库 `main` 分支，选择 **Free**。
+2. **Root Directory** 填 `backend`，**Language / Runtime** 选 **Docker**，Dockerfile 为 `./Dockerfile`。Render 使用 Dockerfile 构建和启动，无需另填构建或启动命令；容器监听 `0.0.0.0` 和 Render 提供的 `PORT`。
+3. 在 **Environment** 中添加：
+   - `LLM_API_KEY`、`LLM_BASE_URL`、`LLM_MODEL`：模型服务配置。
+   - `LLM_FAST_MODEL`、`LLM_FAST_DISABLE_THINKING`（可选）：模型路由配置。
+   - `DATABASE_URL`：使用 Supabase **Session pooler** 连接串，确保重启后数据不丢失。
+   - `SUPABASE_URL`、`SUPABASE_SERVICE_ROLE_KEY`、`SUPABASE_BUCKET`：对象存储配置。
+   - `DISABLE_LOCAL_EMBEDDING=true`：免费版推荐开启降级。
+4. **Health Check Path**（可选）填 `/health`。部署后访问 `https://你的后端域名/health` 检查状态。
+5. 若改用原生 **Python 3**，项目没有 `requirements.txt`，需手动设置构建命令 `uv sync --frozen --no-dev` 和启动命令 `exec .venv/bin/uvicorn main:app --host 0.0.0.0 --port $PORT`（Python 3.12 由 `.python-version` 指定）。推荐直接使用 Docker。
+
+**Vercel 前端**
+
+1. 导入同一个 GitHub 仓库，**Root Directory** 填 `frontend`，**Framework Preset** 选 **Vite**。
+2. **Install Command** 填 `pnpm install --frozen-lockfile`，**Build Command** 填 `pnpm build`，**Output Directory** 填 `dist`。
+3. 添加环境变量 `VITE_API_BASE`，值为 Render 后端的 HTTPS 地址（末尾斜杠可有可无），然后 Deploy。修改该变量后需要重新部署前端。不要把任何后端密钥填入前端环境变量。
+4. 后端已启用 CORS，前端可跨域调用 Render API。
+
 ## 当前限制与后续规划
 
 - 当前版本面向单用户场景，公开部署给多用户前可接入 Supabase Auth 实现用户登录与按 `user_id` 隔离数据。
-- M1 简历诊断使用思考模型时延迟较长，后续可通过 Model Routing 路由至轻量快模型将响应压至 3 秒内。
+- 关闭深度思考会缩短响应时间，但复杂任务可能需要更深入的推理；可通过模型路由配置在速度与质量之间权衡。
 
 ## 界面设计参考
 

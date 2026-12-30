@@ -4,8 +4,11 @@ import re
 import time
 from pathlib import Path
 
+from fastapi import Response
+
 from agent import MemoryStore, run_interview_agent
-from main import MODEL, AnalyzeRequest, analyze_resume, client, kb
+from llm_router import select_route
+from main import AnalyzeRequest, analyze_resume, client, kb
 
 
 # ============== 1. RAG 召回率评测 (Recall@2) ==============
@@ -59,8 +62,11 @@ async def eval_analyze_anti_hallucination() -> dict:
     # 故意不给任何百分比数据，测试模型会不会凭空编造数字
     resume = "3年前端开发工程师，熟悉 React 和 TypeScript，负责过公司中后台系统的日常迭代和页面维护。"
 
+    route = select_route("analyze")
+    response = Response()
     t0 = time.perf_counter()
-    report = await analyze_resume(AnalyzeRequest(jd=jd, resume=resume))
+    # eval 直接调用接口函数，传入 Response 接收路由诊断信息
+    report = await analyze_resume(AnalyzeRequest(jd=jd, resume=resume), response=response)
     elapsed_s = round(time.perf_counter() - t0, 2)
 
     fabricated_numbers = []
@@ -80,6 +86,8 @@ async def eval_analyze_anti_hallucination() -> dict:
         "source_quote_present": quote_ok,
         "no_fabricated_percentage": no_hallucination,
         "fabricated_found": fabricated_numbers,
+        "model": response.headers.get("X-OfferPilot-Model", route.model),
+        "thinking_enabled": route.thinking_enabled,
         "latency_s": elapsed_s,
     }
 
@@ -101,7 +109,6 @@ async def eval_agent_tool_calling() -> dict:
     try:
         res = await run_interview_agent(
             client=client,
-            model=MODEL,
             kb=kb,
             memory=tmp_memory,
             jd="AI 应用研发工程师",
@@ -133,7 +140,10 @@ async def main() -> None:
     m1_res = await eval_analyze_anti_hallucination()
     print(
         f"[2/3] {m1_res['metric']}: Schema通过={m1_res['schema_valid']}, "
-        f"无编造百分比={m1_res['no_fabricated_percentage']}, 耗时 {m1_res['latency_s']} s"
+        f"无编造百分比={m1_res['no_fabricated_percentage']}, "
+        f"模型={m1_res['model']}, "
+        f"深度思考={'关闭 (enable_thinking=false)' if m1_res['thinking_enabled'] is False else '模型默认'}, "
+        f"耗时 {m1_res['latency_s']} s"
     )
 
     m4_res = await eval_agent_tool_calling()

@@ -72,25 +72,37 @@ def fetch_all_chunks_with_embeddings() -> list[tuple[str, int, str, list[float],
         ).fetchall()
     # 旧文档或尚未添加 file_url 列的数据库，原文件地址为 None
     return [
-        (row[0], row[1], row[2], [float(x) for x in json.loads(row[3])],
+        (row[0], row[1], row[2], [float(x) for x in json.loads(row[3])] if row[3] is not None else [],
          row[4] if len(row) > 4 else None)
         for row in rows
     ]
 
 
 def insert_chunks(
-    rows: list[tuple[str, int, str, list[float]]]
-    | list[tuple[str, int, str, list[float], str | None]],
+    rows: list[tuple[str, int, str, list[float] | None]]
+    | list[tuple[str, int, str, list[float] | None, str | None]],
 ) -> None:
     """在同一个事务里批量写入一篇文档的所有片段、向量和原文件地址"""
     if not rows:
         return
     params = [
-        (row[0], row[1], row[2], _to_pgvector(row[3]), row[4] if len(row) > 4 else None)
+        (row[0], row[1], row[2], _to_pgvector(row[3]) if row[3] is not None else None, row[4] if len(row) > 4 else None)
         for row in rows
     ]
     with get_conn() as conn:
         with conn.cursor() as cur:
+            if any(param[3] is None for param in params):
+                # 早期数据库要求向量非空；首次保存降级文档时放宽限制，不修改已有数据
+                cur.execute(
+                    """
+                    SELECT attnotnull FROM pg_attribute
+                    WHERE attrelid = 'kb_chunks'::regclass AND attname = 'embedding'
+                    """
+                )
+                constraint = cur.fetchone()
+                if constraint and constraint[0]:
+                    cur.execute("ALTER TABLE kb_chunks ALTER COLUMN embedding DROP NOT NULL")
+                    logger.info("已允许 kb_chunks.embedding 保存 NULL，以降级模式保存文档")
             if any(param[4] is not None for param in params):
                 cur.executemany(
                     """
