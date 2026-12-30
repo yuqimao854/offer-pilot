@@ -97,12 +97,38 @@ def _is_fastembed_installed() -> bool:
         return False
 
 
-def _use_keyword_only() -> bool:
-    """主动关闭或未安装可选依赖时，自动只使用关键词检索"""
+# DashScope 的 text-embedding-v4 每次最多处理 10 条文本
+EMBEDDING_BATCH_SIZE = 10
+_cloud_client: Any = None
+_cloud_client_config: tuple[str, str] | None = None
+
+
+def _env(name: str) -> str:
+    return os.getenv(name, "").strip()
+
+
+def _cloud_api_key() -> str:
+    """未单独配置向量接口密钥时，复用大模型的密钥"""
+    return _env("EMBEDDING_API_KEY") or _env("LLM_API_KEY")
+
+
+def _use_cloud_embedding() -> bool:
+    """优先级 1：配置了云端向量模型且有可用密钥"""
+    return bool(_env("EMBEDDING_MODEL") and _cloud_api_key())
+
+
+def _use_local_keyword_only() -> bool:
     return is_local_embedding_disabled() or not _is_fastembed_installed()
 
 
-def get_embedding_status() -> Literal["fastembed", "disabled", "unavailable"]:
+def _use_keyword_only() -> bool:
+    """云端和本地向量都不可用时，自动只使用关键词检索"""
+    return not _use_cloud_embedding() and _use_local_keyword_only()
+
+
+def get_embedding_status() -> str:
+    if _use_cloud_embedding():
+        return f"api:{_env('EMBEDDING_MODEL')}"
     if is_local_embedding_disabled():
         return "disabled"
     if not _is_fastembed_installed() or _embedding_unavailable:
@@ -114,7 +140,7 @@ def _get_embedding_model() -> "TextEmbedding | None":
     """懒加载：第一次需要把文字转成向量时才加载模型"""
     global _embedding_model
     with _embedding_lock:
-        if _use_keyword_only():
+        if _use_local_keyword_only():
             return None
         if _embedding_model is not None:
             return _embedding_model
@@ -146,8 +172,64 @@ def _get_embedding_model() -> "TextEmbedding | None":
             return None
 
 
+def _embed_cloud(texts: list[str]) -> list[list[float]] | None:
+    """调用 OpenAI 兼容的云端向量接口；失败时本次降级为关键词检索，下次请求可重试"""
+    global _cloud_client, _cloud_client_config
+    model = _env("EMBEDDING_MODEL")
+    try:
+        from openai import OpenAI
+
+        api_key = _cloud_api_key()
+        base_url = _env("EMBEDDING_BASE_URL") or _env("LLM_BASE_URL")
+        embedding_dims = int(_env("EMBEDDING_DIMENSIONS") or "512")
+        if embedding_dims <= 0:
+            raise ValueError("EMBEDDING_DIMENSIONS 必须是正整数")
+
+        # 复用同一个客户端，保留已建立的网络连接，减少每次检索的等待时间
+        with _embedding_lock:
+            config = (api_key, base_url)
+            if _cloud_client is None or _cloud_client_config != config:
+                _cloud_client = OpenAI(
+                    api_key=api_key,
+                    base_url=base_url or "https://api.openai.com/v1",
+                    timeout=20.0,
+                    max_retries=1,
+                )
+                _cloud_client_config = config
+            client = _cloud_client
+
+        vectors: list[list[float]] = []
+        for start in range(0, len(texts), EMBEDDING_BATCH_SIZE):
+            batch = texts[start:start + EMBEDDING_BATCH_SIZE]
+            response = client.embeddings.create(
+                model=model, input=batch, dimensions=embedding_dims, encoding_format="float"
+            )
+            # 按接口返回的 index 排序，保证向量与输入文本一一对应
+            data = sorted(response.data, key=lambda item: item.index)
+            if [item.index for item in data] != list(range(len(batch))):
+                raise ValueError("云端返回的向量与输入文本不一致")
+            for item in data:
+                values = [float(x) for x in item.embedding]
+                if len(values) != embedding_dims or not all(math.isfinite(x) for x in values):
+                    raise ValueError("云端返回的向量维度或数值不正确")
+                vectors.append(_normalize(values))
+        return vectors
+    except Exception as error:
+        # 不记录原始错误内容，避免其中包含密钥、服务地址或文档内容
+        status = getattr(error, "status_code", None)
+        logger.warning(
+            "云端向量模型 %s 调用失败（%s%s），本次自动降级为 TF-IDF 关键词检索",
+            model, type(error).__name__, f", HTTP {status}" if status else "",
+        )
+        return None
+
+
 def _embed(texts: list[str]) -> list[list[float]] | None:
     """批量把文字转成归一化向量；关闭或失败时返回 None，由调用方降级"""
+    # 1. 云端 API -> 2. 本地 fastembed -> 3. None（仅关键词检索）
+    # 云端失败时不改用本地模型，避免把不同模型生成的向量混在一起比较
+    if _use_cloud_embedding():
+        return _embed_cloud(texts)
     with _embedding_lock:
         if _use_keyword_only():
             return None
@@ -165,7 +247,7 @@ def _embed(texts: list[str]) -> list[list[float]] | None:
 
 
 class SimpleKnowledgeBase:
-    """轻量级 RAG 知识库：TF-IDF 关键词检索 + 本地向量语义检索 + RRF 融合排序"""
+    """轻量级 RAG 知识库：TF-IDF 关键词检索 + 云端或本地向量语义检索 + RRF 融合排序"""
 
     def __init__(self, use_db: bool = True) -> None:
         self.chunks: list[DocChunk] = []
@@ -201,7 +283,7 @@ class SimpleKnowledgeBase:
 
         # 2. 数据库模式下先持久化，成功后再更新内存，保证两边一致
         if self.use_db:
-            if vectors is None and _use_keyword_only():
+            if vectors is None and (_use_keyword_only() or _use_cloud_embedding()):
                 # 关闭向量模型或未安装 fastembed 时仍然保存原文，向量字段写入 NULL
                 db.insert_chunks([
                     (chunk.doc_name, chunk.chunk_id, chunk.content, None, chunk.file_url)
@@ -256,7 +338,9 @@ class SimpleKnowledgeBase:
 
     def _vector_rank(self, query: str) -> list[tuple[int, float]]:
         """向量检索：把查询也转成向量，比较它和每个片段的语义相似度"""
-        if not self.chunks or not query.strip() or _embedding_unavailable or _use_keyword_only():
+        if not self.chunks or not query.strip() or _use_keyword_only():
+            return []
+        if _embedding_unavailable and not _use_cloud_embedding():
             return []
 
         # 如果之前有片段没生成向量，在这里补齐
@@ -323,7 +407,10 @@ class SimpleKnowledgeBase:
             ranked = self._keyword_rank(query)
         else:
             vector_ranked = self._vector_rank(query)
-            if _embedding_unavailable:
+            if not vector_ranked and _use_cloud_embedding():
+                # 云端接口失败或没有相似向量时，直接返回完整的关键词检索结果
+                ranked = self._keyword_rank(query)
+            elif _embedding_unavailable and not _use_cloud_embedding():
                 # 向量模型不可用：返回原来的关键词检索结果，保证服务不中断
                 ranked = self._keyword_rank(query)
             elif mode == "vector":
@@ -367,7 +454,8 @@ if __name__ == "__main__":
 
     print(f"已入库 {len(kb.chunks)} 个片段（含模型加载，耗时 {ingest_ms:.2f} ms）")
     if kb._chunk_embeddings and kb._chunk_embeddings[0]:
-        print(f"向量模型：{EMBEDDING_MODEL}，维度：{len(kb._chunk_embeddings[0])}")
+        active_model = _env("EMBEDDING_MODEL") if _use_cloud_embedding() else EMBEDDING_MODEL
+        print(f"向量模型：{active_model}，维度：{len(kb._chunk_embeddings[0])}")
     else:
         print("向量模型不可用，当前只有关键词检索")
 

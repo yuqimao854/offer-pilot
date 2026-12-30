@@ -1,5 +1,7 @@
 # OfferPilot — AI 简历诊断与模拟面试官
 
+**[OfferPilot 在线体验](https://offer-pilot-three.vercel.app/)**
+
 OfferPilot 是一个全栈 AI 求职助手，基于 React + TypeScript 和 Python + FastAPI 构建。它将简历诊断、混合检索（Hybrid Search）知识库、Agent + SSE 实时流式模拟面试，以及基于 Supabase PostgreSQL + `pgvector` 的云端持久化串联起来，帮助候选人针对目标岗位高效备战。
 
 ## 核心功能
@@ -8,7 +10,7 @@ OfferPilot 是一个全栈 AI 求职助手，基于 React + TypeScript 和 Pytho
 - **双模式实时模拟面试**：
   - **Agent 流式模式（Agent + SSE）**：自主决策调用工具（检索面经、记录评分、回看短板），并通过 SSE 实时推送工具轨迹、RAG 引用来源、最新评分与面试官逐字回复，支持随时中止；
   - **轻量流式模式**：直接检索 RAG 并流式输出回复。
-- **混合检索 RAG 知识库（Hybrid Search）**：支持上传/拖拽 `.pdf` / `.md` / `.txt`（单个文件不超过 10 MB）或粘贴文本，结合 **TF-IDF 关键词检索** 与 **本地 ONNX 向量检索（`fastembed` + `BAAI/bge-small-zh-v1.5`，512 维）**，使用 **RRF（Reciprocal Rank Fusion）** 融合排序并展示引用来源。
+- **混合检索 RAG 知识库（Hybrid Search）**：支持上传/拖拽 `.pdf` / `.md` / `.txt`（单个文件不超过 10 MB）或粘贴文本，结合 **TF-IDF 关键词检索** 与 **语义向量检索（云端 OpenAI 兼容 Embedding API，如阿里云百炼 `text-embedding-v4`；或本地 ONNX `fastembed` + `BAAI/bge-small-zh-v1.5`，均为 512 维）**，使用 **RRF（Reciprocal Rank Fusion）** 融合排序并展示引用来源。
 - **原文件云端归档（OSS）**：上传的文件原样保存到 **Supabase Storage**，手动粘贴的文字自动归档为 UTF-8 文件（默认 `.txt`）。文件地址记录在 `kb_chunks.file_url`，可在文档列表点击「查看原文件」；同名文档按独立文件分别展示。未配置对象存储时，仍可正常切块入库，但不保存原文件。
 - **短期与长期记忆**：多轮对话超过 6 条时自动触发滑动窗口 + 摘要压缩（短期记忆）；面试评分与 512 维知识库向量持久化至 **Supabase PostgreSQL + `pgvector`**（未配置 `DATABASE_URL` 时自动回退至本地内存与 JSON 文件）。
 - **自动化评测**：通过 `backend/eval.py` 量化检验 RAG 同义词召回率、结构化防幻觉与 Agent 工具调用准确率。
@@ -31,7 +33,7 @@ flowchart LR
     FE -->|REST / SSE| API[FastAPI 后端]
     API --> P[提示词与 Pydantic 校验]
     P --> LLM[OpenAI 兼容大模型]
-    API --> RAG[混合检索 RAG<br/>TF-IDF + bge-small-zh + RRF]
+    API --> RAG[混合检索 RAG<br/>TF-IDF + 云端/本地向量 + RRF]
     API --> AG[面试 Agent ReAct 循环]
     AG --> LLM
     AG -->|检索工具| RAG
@@ -58,6 +60,7 @@ offer-pilot/
 │   ├── schemas.py               # 请求与响应 Pydantic 数据结构
 │   ├── prompts.py               # 默认知识库与提示词构建
 │   ├── rag.py                   # 文档切块、TF-IDF + 向量 + RRF 混合检索
+│   ├── reindex_embeddings.py    # 切换向量模型后重新计算数据库中的向量
 │   ├── agent.py                 # Agent ReAct 工具调用、SSE 流式与双层记忆
 │   ├── eval.py                  # 自动化评测（含同义词召回、防幻觉与工具调用）
 │   ├── .env.example
@@ -168,11 +171,33 @@ cd backend && uv run --extra local-embedding python eval.py
 - `LLM_FAST_DISABLE_THINKING=false` 可让快速通道恢复模型默认行为。
 - `POST /api/analyze` 通过 `X-OfferPilot-Model` 和 `X-OfferPilot-Latency-Ms` 响应头返回本次使用的模型和耗时。
 
+## 云端 Embedding API
+
+设置 `EMBEDDING_MODEL=text-embedding-v4` 后，后端调用 OpenAI 兼容接口生成向量，每次请求最多 10 条文本。`EMBEDDING_DIMENSIONS` 默认为 `512`，与数据库的 `kb_chunks.embedding vector(512)` 一致。
+
+- 默认复用 `LLM_API_KEY` 和 `LLM_BASE_URL`。使用阿里云百炼（DashScope）时，只需增加 `EMBEDDING_MODEL`。
+- 如需使用其他向量服务，可设置 `EMBEDDING_API_KEY` 和 `EMBEDDING_BASE_URL`；使用不同服务商时请同时设置这两项，避免把大模型密钥发送给其他服务商。
+- 优先级：云端 Embedding API → 本地 `fastembed` → TF-IDF 关键词检索。云端接口调用失败时，本次检索临时降级为 TF-IDF，新上传的文档仍会保存原文（向量为 `NULL`），下次请求会再次尝试云端接口。
+- `/health` 返回的 `embedding` 为 `api:text-embedding-v4` 表示已配置云端向量模型。
+
+### 切换向量模型后重建索引
+
+不同模型生成的向量不能直接比较。切换模型（包括从本地 `fastembed` 切换到云端 API，或反向切换）后，请在本地 `backend/` 目录运行：
+
+```bash
+cd backend
+EMBEDDING_MODEL=text-embedding-v4 uv run python reindex_embeddings.py
+```
+
+脚本会重新计算 `kb_chunks` 中所有片段的向量，只更新 `embedding` 字段，不修改原文和原文件。所有向量生成成功后，在同一个事务中写入数据库；失败时保留原有数据。运行前请暂停上传文档。
+
+本地和 Vercel 如果连接同一个数据库，必须配置相同的 `EMBEDDING_MODEL` 和维度。重建完成后重启本地后端；Vercel 添加环境变量后需重新部署。
+
 ## 低内存降级
 
-`fastembed` 是可选依赖。默认 `DISABLE_LOCAL_EMBEDDING=false`：安装了 `fastembed` 时使用 TF-IDF + `fastembed` 混合检索；未安装时（例如 Vercel 默认部署）自动使用 TF-IDF 关键词检索，无需额外配置。在 Render Free 等 512MB 内存的云容器上，可设置 `DISABLE_LOCAL_EMBEDDING=true`（也接受 `1` 或 `yes`）并重新部署/重启：后端不会加载 `fastembed`，检索降级为 TF-IDF 关键词检索。原文件仍保存到 Supabase Storage，新文档的文字片段仍写入 PostgreSQL，向量字段为 `NULL`。
+未启用云端 Embedding API 时，`fastembed` 是可选依赖。默认 `DISABLE_LOCAL_EMBEDDING=false`：安装了 `fastembed` 时使用 TF-IDF + `fastembed` 混合检索；未安装时（例如 Vercel 默认部署）自动使用 TF-IDF 关键词检索，无需额外配置。在 Render Free 等 512MB 内存的云容器上，可设置 `DISABLE_LOCAL_EMBEDDING=true`（也接受 `1` 或 `yes`）并重新部署/重启：后端不会加载 `fastembed`，检索降级为 TF-IDF 关键词检索。原文件仍保存到 Supabase Storage，新文档的文字片段仍写入 PostgreSQL，向量字段为 `NULL`。
 
-现有数据库的 `kb_chunks.embedding` 如果是非空列，后端会在首次以降级模式写入文档时自动取消该列的非空限制（`ALTER TABLE kb_chunks ALTER COLUMN embedding DROP NOT NULL`），保留已有数据；数据库用户需要拥有修改表结构的权限。重新启用向量检索后，缺少的向量会在检索时在内存中补算。可通过 `GET /health` 的 `embedding` 字段（`fastembed` 表示可用，`disabled` 表示主动关闭，`unavailable` 表示未安装或加载失败）和 `model_routing` 查看当前配置。
+现有数据库的 `kb_chunks.embedding` 如果是非空列，后端会在首次以降级模式写入文档时自动取消该列的非空限制（`ALTER TABLE kb_chunks ALTER COLUMN embedding DROP NOT NULL`），保留已有数据；数据库用户需要拥有修改表结构的权限。重新启用向量检索后，缺少的向量会在检索时在内存中补算。可通过 `GET /health` 的 `embedding` 字段（`api:<模型名>` 表示云端 API，`fastembed` 表示本地模型可用，`disabled` 表示主动关闭，`unavailable` 表示未安装或加载失败）和 `model_routing` 查看当前配置。
 
 ## 公网部署
 
@@ -196,6 +221,11 @@ cd backend && uv run --extra local-embedding python eval.py
 | `SUPABASE_BUCKET` | 可选 | 默认 `offer-pilot-files` |
 | `LLM_FAST_MODEL` | 可选 | 快速任务使用的模型；不填则使用 `LLM_MODEL` |
 | `LLM_FAST_DISABLE_THINKING` | 可选 | 默认 `true`，在支持的模型上关闭快速任务的深度思考 |
+| `EMBEDDING_MODEL` | 可选（推荐） | 使用阿里云百炼时填 `text-embedding-v4`，启用云端语义向量与 TF-IDF 混合检索，默认复用 `LLM_API_KEY` 和 `LLM_BASE_URL` |
+| `EMBEDDING_DIMENSIONS` | 可选 | 默认 `512` |
+| `EMBEDDING_API_KEY`、`EMBEDDING_BASE_URL` | 可选 | 仅在云端向量使用独立服务时填写；留空则分别使用 `LLM_API_KEY`、`LLM_BASE_URL` |
+
+   启用或切换云端向量模型时，先在本地运行 [`reindex_embeddings.py`](./backend/reindex_embeddings.py) 重建已有向量（见上文「切换向量模型后重建索引」），并让本地 `backend/.env` 使用相同的向量模型，然后在 Vercel 重新部署。
 
    以上变量请直接填写到 Vercel，不要把 `backend/.env` 提交到 Git。**不要添加 `VITE_API_BASE`**，生产构建会自动使用同域接口；也不要给后端密钥添加 `VITE_` 前缀，否则可能被打包进前端。
 
@@ -203,7 +233,7 @@ cd backend && uv run --extra local-embedding python eval.py
 
 注意事项：
 
-- Vercel 默认不安装可选的 `fastembed`，以减小函数体积，检索自动降级为 TF-IDF 关键词检索，`/health` 返回 `"embedding": "unavailable"`。本地使用 `uv sync --extra local-embedding` 可继续使用完整混合检索。
+- Vercel 默认不安装可选的 `fastembed`，以减小函数体积。配置 `EMBEDDING_MODEL=text-embedding-v4` 后使用云端混合检索，`/health` 返回 `"embedding": "api:text-embedding-v4"`；未配置时自动降级为 TF-IDF 关键词检索，`/health` 返回 `"embedding": "unavailable"`。本地使用 `uv sync --extra local-embedding` 也可运行本地向量模型，但与线上共用数据库时应保持相同的向量模型。
 - 必须配置 `DATABASE_URL`：知识库和面试评分保存到 Supabase，运行时不写入本地 `memory_store.json`。Vercel 的函数文件系统基本只读，本地文件也不会在不同实例之间持久保存。
 - Vercel 函数默认接受的请求体最大为 **4.5 MB**，比应用本身的 10 MB 上传限制更小。线上请上传 4 MB 以下的文件，或分次粘贴文本。
 - 当前应用没有用户登录。公开部署后，任何拿到网址的人都可能读取、添加或删除知识库和评分，并消耗模型 API 额度；请勿在公开站点上传含敏感个人信息的简历。
