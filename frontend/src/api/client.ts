@@ -3,8 +3,10 @@ import type {
   KBListResponse, MatchReport, Profile, ScoresResponse, StreamEvent,
 } from '../types';
 
+// 生产构建默认使用同域接口；本地开发默认连接本地 FastAPI
 export const API_BASE = (
-  import.meta.env.VITE_API_BASE || 'http://127.0.0.1:8000'
+  import.meta.env.VITE_API_BASE ||
+  (import.meta.env.PROD ? '' : 'http://127.0.0.1:8000')
 ).replace(/\/+$/, '');
 
 export function isAbortError(error: unknown): boolean {

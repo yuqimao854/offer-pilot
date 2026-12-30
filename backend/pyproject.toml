@@ -9,7 +9,6 @@ authors = [
 requires-python = ">=3.12"
 dependencies = [
     "fastapi>=0.169.1",
-    "fastembed>=0.10.0",
     "httpx>=0.29.0",
     "openai>=3.76.1",
     "psycopg[binary]>=3.3.11",
@@ -18,6 +17,11 @@ dependencies = [
     "python-dotenv>=1.2.5",
     "python-multipart>=0.0.37",
     "uvicorn>=0.58.0",
+]
+
+[project.optional-dependencies]
+local-embedding = [
+    "fastembed>=0.10.0",
 ]
 
 # 应用直接运行模块脚本，无需构建 Python 包

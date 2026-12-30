@@ -19,7 +19,7 @@ from db import is_db_configured
 from agent import MemoryStore, run_interview_agent, stream_interview_agent
 from llm_router import build_chat_kwargs, get_routing_summary, select_route
 from prompts import DEFAULT_INTERVIEW_BANK, build_analyze_prompt, build_interview_prompt
-from rag import SimpleKnowledgeBase, is_local_embedding_disabled
+from rag import SimpleKnowledgeBase, get_embedding_status
 from storage import CONTENT_TYPES, delete_from_oss, upload_file_to_storage, extract_text_from_file, is_storage_configured, upload_to_oss
 from schemas import AnalyzeRequest as AnalyzeRequest, InterviewRequest, KBDocumentRequest, MatchReport
 
@@ -67,7 +67,7 @@ async def health():
         "storage": "supabase-pgvector" if is_db_configured() else "local-memory",
         "oss": "supabase-storage" if is_storage_configured() else "disabled",
         "model_routing": get_routing_summary(),
-        "embedding": "disabled" if is_local_embedding_disabled() else "fastembed",
+        "embedding": get_embedding_status(),
     }
 
 

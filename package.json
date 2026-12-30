@@ -4,7 +4,7 @@
   "description": "OfferPilot — AI 简历诊断与模拟面试平台",
   "main": "index.js",
   "scripts": {
-    "dev:be": "cd backend && uv run uvicorn main:app --reload",
+    "dev:be": "cd backend && uv run --extra local-embedding uvicorn main:app --reload",
     "dev:fe": "pnpm --dir frontend dev",
     "dev": "concurrently -n BE,FE -c cyan,green \"pnpm dev:be\" \"pnpm dev:fe\"",
     "build": "pnpm --dir frontend build",

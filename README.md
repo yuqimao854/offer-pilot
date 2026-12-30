@@ -48,6 +48,7 @@ offer-pilot/
 ├── .gitignore
 ├── package.json                 # 一键启动与检查脚本
 ├── pnpm-lock.yaml
+├── vercel.toml                  # Vercel 前后端同域部署配置
 ├── docker-compose.yml
 ├── backend/
 │   ├── main.py                  # FastAPI 入口与路由
@@ -89,8 +90,10 @@ offer-pilot/
 ```bash
 pnpm install
 pnpm --dir frontend install
-cd backend && uv sync && cd ..
+cd backend && uv sync --extra local-embedding && cd ..
 ```
+
+   `fastembed` 是可选依赖。`uv sync --extra local-embedding` 会安装它，启用完整的本地向量检索（TF-IDF + 向量混合检索）。只运行 `uv sync` 则只安装基础依赖，自动使用 TF-IDF 关键词检索。
 
 2. 配置环境变量。首次使用且尚无 `backend/.env` 时创建配置文件，并填写以下变量：
 
@@ -115,6 +118,7 @@ pnpm dev
 
    打开 [http://localhost:5173](http://localhost:5173)。后端默认运行在 [http://127.0.0.1:8000](http://127.0.0.1:8000)，交互式 API 文档见 [http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs)。
 
+未设置 `VITE_API_BASE` 时，前端开发模式（`pnpm dev`）默认连接 `http://127.0.0.1:8000`，生产构建默认请求同一域名下的 `/api/...` 和 `/health`。
 如需连接其他后端地址，可创建 `frontend/.env.local`，设置 `VITE_API_BASE=https://your-api.example.com`，然后重启开发服务器或重新构建前端。
 
 ## 检查与评测
@@ -124,10 +128,10 @@ pnpm dev
 pnpm check
 
 # 单独运行混合检索对比演示（keyword vs vector vs hybrid）
-cd backend && uv run python rag.py
+cd backend && uv run --extra local-embedding python rag.py
 
 # 运行完整自动化评测（会产生模型 API 调用）
-cd backend && uv run python eval.py
+cd backend && uv run --extra local-embedding python eval.py
 ```
 
 ## 评测结果
@@ -155,9 +159,62 @@ cd backend && uv run python eval.py
 | GET | `/api/memory/scores` | 获取历史评分档案 |
 | DELETE | `/api/memory/scores` | 清空历史评分档案 |
 
-## Docker 部署
+## 模型与思考模式路由
 
-安装 Docker 并准备好 `backend/.env` 后，在项目根目录执行：
+`backend/llm_router.py` 按任务选择模型：
+
+- **快速通道**：简历诊断（`analyze`）和历史对话摘要（`summary`）使用 `LLM_FAST_MODEL`，未配置时回退到 `LLM_MODEL`。支持切换思考模式的通义千问模型默认关闭深度思考；其他模型不发送该私有参数。
+- **主通道**：模拟面试（`interview`）使用 `LLM_MODEL`，保留模型默认的思考行为。
+- `LLM_FAST_DISABLE_THINKING=false` 可让快速通道恢复模型默认行为。
+- `POST /api/analyze` 通过 `X-OfferPilot-Model` 和 `X-OfferPilot-Latency-Ms` 响应头返回本次使用的模型和耗时。
+
+## 低内存降级
+
+`fastembed` 是可选依赖。默认 `DISABLE_LOCAL_EMBEDDING=false`：安装了 `fastembed` 时使用 TF-IDF + `fastembed` 混合检索；未安装时（例如 Vercel 默认部署）自动使用 TF-IDF 关键词检索，无需额外配置。在 Render Free 等 512MB 内存的云容器上，可设置 `DISABLE_LOCAL_EMBEDDING=true`（也接受 `1` 或 `yes`）并重新部署/重启：后端不会加载 `fastembed`，检索降级为 TF-IDF 关键词检索。原文件仍保存到 Supabase Storage，新文档的文字片段仍写入 PostgreSQL，向量字段为 `NULL`。
+
+现有数据库的 `kb_chunks.embedding` 如果是非空列，后端会在首次以降级模式写入文档时自动取消该列的非空限制（`ALTER TABLE kb_chunks ALTER COLUMN embedding DROP NOT NULL`），保留已有数据；数据库用户需要拥有修改表结构的权限。重新启用向量检索后，缺少的向量会在检索时在内存中补算。可通过 `GET /health` 的 `embedding` 字段（`fastembed` 表示可用，`disabled` 表示主动关闭，`unavailable` 表示未安装或加载失败）和 `model_routing` 查看当前配置。
+
+## 公网部署
+
+### Vercel 一键全栈免费部署（免绑卡、前后端同域 `vercel.toml`，推荐）
+
+使用 Vercel Hobby 免费版即可部署，无需绑定银行卡。根目录的 [`vercel.toml`](./vercel.toml) 将 Vite 前端和 FastAPI 后端放进**同一个 Vercel 项目**：`/api/*` 和 `/health` 交给后端，其余路径交给前端。Vercel Services 目前为 Beta 功能，所有套餐均可使用。
+
+1. 准备好 Supabase PostgreSQL（启用 `pgvector` 并创建 `kb_chunks` 和 `interview_scores` 数据表）和 Storage 存储桶。
+2. 使用 [Vercel](https://vercel.com/new) 的 Hobby 账号，通过 GitHub 登录，导入 `yuqimao854/offer-pilot`。
+3. **Root Directory 保持仓库根目录 `./`**，不要改成 `frontend` 或 `backend`，因为根目录的 `vercel.toml` 已定义两个服务。构建命令和输出目录保持默认，不要单独覆盖。
+4. 在导入页面的 **Environment Variables** 中添加以下变量（部署后可在 **Project Settings → Environment Variables** 修改，修改后需重新部署）：
+
+| 变量 | 是否必填 | 填写内容 |
+| --- | --- | --- |
+| `LLM_API_KEY` | 必填 | 模型服务密钥 |
+| `LLM_BASE_URL` | 必填 | OpenAI 兼容接口地址，与本地配置一致 |
+| `LLM_MODEL` | 必填 | 主模型名称，与本地配置一致 |
+| `DATABASE_URL` | 必填 | Supabase PostgreSQL **Session pooler** 连接串 |
+| `SUPABASE_URL` | 保存原文件时必填 | Supabase Project URL |
+| `SUPABASE_SERVICE_ROLE_KEY` | 保存原文件时必填 | Supabase Secret key 或 service_role key |
+| `SUPABASE_BUCKET` | 可选 | 默认 `offer-pilot-files` |
+| `LLM_FAST_MODEL` | 可选 | 快速任务使用的模型；不填则使用 `LLM_MODEL` |
+| `LLM_FAST_DISABLE_THINKING` | 可选 | 默认 `true`，在支持的模型上关闭快速任务的深度思考 |
+
+   以上变量请直接填写到 Vercel，不要把 `backend/.env` 提交到 Git。**不要添加 `VITE_API_BASE`**，生产构建会自动使用同域接口；也不要给后端密钥添加 `VITE_` 前缀，否则可能被打包进前端。
+
+5. 点击 **Deploy**。部署完成后访问 `https://你的域名.vercel.app/health`，应返回 `"status": "ok"` 和 `"storage": "supabase-pgvector"`，再打开网站测试简历诊断和模拟面试。之后推送到 `main` 分支会自动触发部署。
+
+注意事项：
+
+- Vercel 默认不安装可选的 `fastembed`，以减小函数体积，检索自动降级为 TF-IDF 关键词检索，`/health` 返回 `"embedding": "unavailable"`。本地使用 `uv sync --extra local-embedding` 可继续使用完整混合检索。
+- 必须配置 `DATABASE_URL`：知识库和面试评分保存到 Supabase，运行时不写入本地 `memory_store.json`。Vercel 的函数文件系统基本只读，本地文件也不会在不同实例之间持久保存。
+- Vercel 函数默认接受的请求体最大为 **4.5 MB**，比应用本身的 10 MB 上传限制更小。线上请上传 4 MB 以下的文件，或分次粘贴文本。
+- 当前应用没有用户登录。公开部署后，任何拿到网址的人都可能读取、添加或删除知识库和评分，并消耗模型 API 额度；请勿在公开站点上传含敏感个人信息的简历。
+
+### 备选方案：Docker / Render
+
+如果需要长期运行的服务器或完整向量检索，可以使用以下备选方案。
+
+#### Docker 部署
+
+Docker 镜像默认安装 `fastembed`，可按需设置 `DISABLE_LOCAL_EMBEDDING=true` 关闭向量检索。安装 Docker 并准备好 `backend/.env` 后，在项目根目录执行：
 
 ```bash
 [ -f backend/memory_store.json ] || echo '[]' > backend/memory_store.json
@@ -170,28 +227,13 @@ docker compose up --build
 VITE_API_BASE=https://your-api.example.com docker compose up --build
 ```
 
-## 模型与思考模式路由
-
-`backend/llm_router.py` 按任务选择模型：
-
-- **快速通道**：简历诊断（`analyze`）和历史对话摘要（`summary`）使用 `LLM_FAST_MODEL`，未配置时回退到 `LLM_MODEL`。支持切换思考模式的通义千问模型默认关闭深度思考；其他模型不发送该私有参数。
-- **主通道**：模拟面试（`interview`）使用 `LLM_MODEL`，保留模型默认的思考行为。
-- `LLM_FAST_DISABLE_THINKING=false` 可让快速通道恢复模型默认行为。
-- `POST /api/analyze` 通过 `X-OfferPilot-Model` 和 `X-OfferPilot-Latency-Ms` 响应头返回本次使用的模型和耗时。
-
-## 低内存降级
-
-默认 `DISABLE_LOCAL_EMBEDDING=false`，使用 TF-IDF + `fastembed` 混合检索。在 Render Free 等 512MB 内存的云容器上，可设置 `DISABLE_LOCAL_EMBEDDING=true`（也接受 `1` 或 `yes`）并重新部署/重启：后端不会加载 `fastembed`，检索降级为 TF-IDF 关键词检索。原文件仍保存到 Supabase Storage，新文档的文字片段仍写入 PostgreSQL，向量字段为 `NULL`。
-
-现有数据库的 `kb_chunks.embedding` 如果是非空列，后端会在首次以降级模式写入文档时自动取消该列的非空限制（`ALTER TABLE kb_chunks ALTER COLUMN embedding DROP NOT NULL`），保留已有数据；数据库用户需要拥有修改表结构的权限。重新启用向量检索后，缺少的向量会在检索时在内存中补算。可通过 `GET /health` 的 `embedding` 字段（`fastembed` 或 `disabled`）和 `model_routing` 查看当前配置。
-
-## Render + Vercel 免费公网部署
+#### Render + 独立 Vercel 前端部署
 
 先准备好已有的 Supabase PostgreSQL（启用 `pgvector` 并创建数据表）和 Storage 存储桶。
 
 **Render 后端**
 
-1. 新建 **Web Service**，连接 GitHub 仓库 `main` 分支，选择 **Free**。
+1. Render 可能要求绑定银行卡。新建 **Web Service**，连接 GitHub 仓库 `main` 分支，选择 **Free**。
 2. **Root Directory** 填 `backend`，**Language / Runtime** 选 **Docker**，Dockerfile 为 `./Dockerfile`。Render 使用 Dockerfile 构建和启动，无需另填构建或启动命令；容器监听 `0.0.0.0` 和 Render 提供的 `PORT`。
 3. 在 **Environment** 中添加：
    - `LLM_API_KEY`、`LLM_BASE_URL`、`LLM_MODEL`：模型服务配置。
@@ -202,7 +244,7 @@ VITE_API_BASE=https://your-api.example.com docker compose up --build
 4. **Health Check Path**（可选）填 `/health`。部署后访问 `https://你的后端域名/health` 检查状态。
 5. 若改用原生 **Python 3**，项目没有 `requirements.txt`，需手动设置构建命令 `uv sync --frozen --no-dev` 和启动命令 `exec .venv/bin/uvicorn main:app --host 0.0.0.0 --port $PORT`（Python 3.12 由 `.python-version` 指定）。推荐直接使用 Docker。
 
-**Vercel 前端**
+**Vercel 前端（仅前端）**
 
 1. 导入同一个 GitHub 仓库，**Root Directory** 填 `frontend`，**Framework Preset** 选 **Vite**。
 2. **Install Command** 填 `pnpm install --frozen-lockfile`，**Build Command** 填 `pnpm build`，**Output Directory** 填 `dist`。

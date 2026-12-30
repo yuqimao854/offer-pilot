@@ -44,7 +44,6 @@ version = "0.1.0"
 source = { virtual = "." }
 dependencies = [
     { name = "fastapi" },
-    { name = "fastembed" },
     { name = "httpx" },
     { name = "openai" },
     { name = "psycopg", extra = ["binary"] },
@@ -55,10 +54,15 @@ dependencies = [
     { name = "uvicorn" },
 ]
 
+[package.optional-dependencies]
+local-embedding = [
+    { name = "fastembed" },
+]
+
 [package.metadata]
 requires-dist = [
     { name = "fastapi", specifier = ">=0.169.1" },
-    { name = "fastembed", specifier = ">=0.10.0" },
+    { name = "fastembed", marker = "extra == 'local-embedding'", specifier = ">=0.10.0" },
     { name = "httpx", specifier = ">=0.29.0" },
     { name = "openai", specifier = ">=3.76.1" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.3.11" },
@@ -68,6 +72,7 @@ requires-dist = [
     { name = "python-multipart", specifier = ">=0.0.37" },
     { name = "uvicorn", specifier = ">=0.58.0" },
 ]
+provides-extras = ["local-embedding"]
 
 [[package]]
 name = "certifi"

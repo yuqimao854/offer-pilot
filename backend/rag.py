@@ -1,3 +1,4 @@
+import importlib.util
 import logging
 import math
 import os
@@ -88,11 +89,32 @@ def is_local_embedding_disabled() -> bool:
     return os.getenv("DISABLE_LOCAL_EMBEDDING", "").strip().lower() in ("1", "true", "yes")
 
 
+def _is_fastembed_installed() -> bool:
+    """只检查是否安装，不导入或加载向量模型"""
+    try:
+        return importlib.util.find_spec("fastembed") is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def _use_keyword_only() -> bool:
+    """主动关闭或未安装可选依赖时，自动只使用关键词检索"""
+    return is_local_embedding_disabled() or not _is_fastembed_installed()
+
+
+def get_embedding_status() -> Literal["fastembed", "disabled", "unavailable"]:
+    if is_local_embedding_disabled():
+        return "disabled"
+    if not _is_fastembed_installed() or _embedding_unavailable:
+        return "unavailable"
+    return "fastembed"
+
+
 def _get_embedding_model() -> "TextEmbedding | None":
     """懒加载：第一次需要把文字转成向量时才加载模型"""
     global _embedding_model
     with _embedding_lock:
-        if is_local_embedding_disabled():
+        if _use_keyword_only():
             return None
         if _embedding_model is not None:
             return _embedding_model
@@ -127,7 +149,7 @@ def _get_embedding_model() -> "TextEmbedding | None":
 def _embed(texts: list[str]) -> list[list[float]] | None:
     """批量把文字转成归一化向量；关闭或失败时返回 None，由调用方降级"""
     with _embedding_lock:
-        if is_local_embedding_disabled():
+        if _use_keyword_only():
             return None
         model = _get_embedding_model()
         if model is None:
@@ -179,8 +201,8 @@ class SimpleKnowledgeBase:
 
         # 2. 数据库模式下先持久化，成功后再更新内存，保证两边一致
         if self.use_db:
-            if vectors is None and is_local_embedding_disabled():
-                # 主动关闭向量模型时仍然保存原文，向量字段写入 NULL
+            if vectors is None and _use_keyword_only():
+                # 关闭向量模型或未安装 fastembed 时仍然保存原文，向量字段写入 NULL
                 db.insert_chunks([
                     (chunk.doc_name, chunk.chunk_id, chunk.content, None, chunk.file_url)
                     for chunk in new_chunks
@@ -234,7 +256,7 @@ class SimpleKnowledgeBase:
 
     def _vector_rank(self, query: str) -> list[tuple[int, float]]:
         """向量检索：把查询也转成向量，比较它和每个片段的语义相似度"""
-        if not self.chunks or not query.strip() or _embedding_unavailable or is_local_embedding_disabled():
+        if not self.chunks or not query.strip() or _embedding_unavailable or _use_keyword_only():
             return []
 
         # 如果之前有片段没生成向量，在这里补齐
@@ -297,7 +319,7 @@ class SimpleKnowledgeBase:
         if not self.chunks or not query.strip():
             return []
 
-        if mode == "keyword" or is_local_embedding_disabled():
+        if mode == "keyword" or _use_keyword_only():
             ranked = self._keyword_rank(query)
         else:
             vector_ranked = self._vector_rank(query)
